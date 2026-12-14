@@ -7,6 +7,8 @@ from dotenv import load_dotenv
 
 from utils import setup_calendar_service
 
+from utils import messages
+
 load_dotenv()
 client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
@@ -113,6 +115,8 @@ def delete_event_api(event_name: str, time_min: str, time_max: str):
 def create_event_prompt(user_prompt: str) -> str:
     """Create a prompt for the ai model to generate calendar event in formatted way"""
 
+    messages.append({"role": "user", "content": user_prompt})
+
     today = dt.datetime.now(tz=dt.timezone.utc).astimezone(tz=ZoneInfo("Europe/Warsaw"))
 
     gemini_instructions = (
@@ -153,25 +157,44 @@ def create_event_prompt(user_prompt: str) -> str:
 
     response = client.models.generate_content(
         model=MODEL_NAME,
-        contents=user_prompt,
+        contents=messages,
         config=config
     )
 
-    if response.candidates[0].content.parts[0].function_call:
-        function_call = response.candidates[0].content.parts[0].function_call
+    ai_message = response.candidates[0].content.parts[0]
+    messages.append({"role": "assistant", "content": str(ai_message)})
+
+    if ai_message.function_call:
+        function_call = ai_message.function_call
         print(f"🛠️ Wywołanie funkcji: {function_call.name}")
         print(f"🧩 Argumenty: {function_call.args}")
+
+        messages.append({
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "call_create_event",
+                "function": {"name": function_call.name, "arguments": function_call.args}
+            }]
+        })
+
+        result = create_event_api(function_call.args)
+        messages.append({
+            "role": "tool",
+            "tool_call_id": "call_create_event",
+            "content": json.dumps(result) if result else "✅ Utworzono wydarzenie"
+        })
+
     else:
         print("❌ Nie znaleziono wywołania funkcji w odpowiedzi.")
         print(f"📝 Tekst odpowiedzi: {response.text}")
-
-    if function_call:
-        create_event_api(function_call.args)
-    else:
-        raise ValueError("Nie znaleziono wywołania funkcji w odpowiedzi. Sprawdź dane wejściowe.")
+        messages.append({"role": "assistant", "content": response.text})
 
 def list_events_prompt(user_prompt: str):
     """Create prompt for ai model to list events from user input and returns two date interval"""
+
+    # 1. zapisz wejście użytkownika
+    messages.append({"role": "user", "content": user_prompt})
+
     today = dt.datetime.now(tz=dt.timezone.utc).astimezone(tz=ZoneInfo("Europe/Warsaw"))
 
     gemini_instructions = (
@@ -182,7 +205,7 @@ def list_events_prompt(user_prompt: str):
         "Rules:\n"
         "- 'dzisiaj' → timeMin = today 00:00, timeMax = today 23:59.\n"
         "- 'jutro' → timeMin = tomorrow 00:00, timeMax = tomorrow 23:59.\n"
-        "- 'ten tydzień' → timeMin = Monday of this week 00:00, timeMax = Sunday of this week 23:59.\n"
+        "- 'ten tydzień' → Monday of this week 00:00, timeMax = Sunday of this week 23:59.\n"
         "- 'przyszły tydzień' → Monday next week → Sunday next week.\n"
         "- 'ten miesiąc' → first day of this month → last day of this month.\n"
         "- 'przyszły miesiąc' → first day of next month → last day of next month.\n"
@@ -194,35 +217,53 @@ def list_events_prompt(user_prompt: str):
 
     with open("./ai_tools_definitions/google_list_events.json", "r", encoding="utf-8") as file:
         ai_tool_google_calendar_object = json.load(file)
-    
+
     tools = genai.types.Tool(function_declarations=[ai_tool_google_calendar_object])
 
     config = genai.types.GenerateContentConfig(
         tools=[tools],
         system_instruction=gemini_instructions
-    )   
+    )
 
+    # 2. używamy CAŁEJ historii zamiast samego user_prompt
     response = client.models.generate_content(
         model=MODEL_NAME,
-        contents=user_prompt,
+        contents=messages,
         config=config
     )
 
-    if response.candidates[0].content.parts[0].function_call:
-        function_call = response.candidates[0].content.parts[0].function_call
+    ai_message = response.candidates[0].content.parts[0]
+    messages.append({"role": "assistant", "content": str(ai_message)})
+
+    if ai_message.function_call:
+        function_call = ai_message.function_call
         print(f"🛠️ Wywołanie funkcji: {function_call.name}")
         print(f"🧩 Argumenty: {function_call.args}")
+
+        messages.append({
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "call_list_events",
+                "function": {"name": function_call.name, "arguments": function_call.args}
+            }]
+        })
+
+        result = list_events_api(function_call.args["timeMin"], function_call.args["timeMax"])
+        messages.append({
+            "role": "tool",
+            "tool_call_id": "call_list_events",
+            "content": json.dumps(result, ensure_ascii=False)
+        })
     else:
         print("❌ Nie znaleziono wywołania funkcji w odpowiedzi.")
         print(f"📝 Tekst odpowiedzi: {response.text}")
-
-    if function_call:
-        list_events_api(function_call.args["timeMin"], function_call.args["timeMax"])
-    else:
-        raise ValueError("Nie znaleziono wywołania funkcji w odpowiedzi. Sprawdź dane wejściowe.")
+        messages.append({"role": "assistant", "content": response.text})
 
 def delete_event_prompt(user_prompt: str):
     """Create prompt for ai model to delete an event from user input."""
+
+    # 1. zapisz wejście użytkownika
+    messages.append({"role": "user", "content": user_prompt})
 
     today = dt.datetime.now(tz=dt.timezone.utc).astimezone(tz=ZoneInfo("Europe/Warsaw"))
 
@@ -259,26 +300,40 @@ def delete_event_prompt(user_prompt: str):
 
     response = client.models.generate_content(
         model=MODEL_NAME,
-        contents=user_prompt,
+        contents=messages,
         config=config
     )
 
-    if response.candidates[0].content.parts[0].function_call:
-        function_call = response.candidates[0].content.parts[0].function_call
+    ai_message = response.candidates[0].content.parts[0]
+    messages.append({"role": "assistant", "content": str(ai_message)})
+
+    if ai_message.function_call:
+        function_call = ai_message.function_call
         print(f"🛠️ Wywołanie funkcji: {function_call.name}")
         print(f"🧩 Argumenty: {function_call.args}")
-    else:
-        print("❌ Nie znaleziono wywołania funkcji w odpowiedzi.")
-        print(f"📝 Tekst odpowiedzi: {response.text}")
 
-    if function_call:
-        delete_event_api(
+        messages.append({
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "call_delete_event",
+                "function": {"name": function_call.name, "arguments": function_call.args}
+            }]
+        })
+
+        result = delete_event_api(
             function_call.args["eventName"],
             function_call.args["timeMin"],
             function_call.args["timeMax"]
         )
+        messages.append({
+            "role": "tool",
+            "tool_call_id": "call_delete_event",
+            "content": json.dumps(result, ensure_ascii=False) if result else "✅ Wydarzenie usunięte"
+        })
     else:
-        raise ValueError("No function call found in the response. Please check the input prompt.")
+        print("❌ Nie znaleziono wywołania funkcji w odpowiedzi.")
+        print(f"📝 Tekst odpowiedzi: {response.text}")
+        messages.append({"role": "assistant", "content": response.text})
 
 
 
